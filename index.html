@@ -140,25 +140,34 @@ function queue(payload) {
   state.outbox.push({ id: Date.now() + "-" + Math.random().toString(36).slice(2, 6), payload, tries: 0 });
   save(); flush();
 }
+const SEND_LIMIT = 45000;   // give up on a stuck connection after 45 seconds and try again
 function post(payload) {
-  return fetch(SCRIPT_URL, { method: "POST", body: JSON.stringify(payload) }).then(r => r.json());
+  const c = new AbortController(), t = setTimeout(() => c.abort(), SEND_LIMIT);
+  return fetch(SCRIPT_URL, { method: "POST", body: JSON.stringify(payload), signal: c.signal }).then(r => r.json()).finally(() => clearTimeout(t));
 }
+let retryId = null;
 async function flush() {
   if (flushing || !SCRIPT_URL || !state.outbox.length) return;
-  flushing = true;
-  for (const item of state.outbox.slice()) {
+  flushing = true; clearTimeout(retryId); retryId = null;
+  const tried = new Set(); let wait = 0;
+  for (;;) {   // exit test first; one stuck item never holds back the others
+    const left = state.outbox.filter(x => !tried.has(x.id));
+    const item = left.find(x => x.payload.type === "exit") || left[0];
+    if (!item) break;
+    tried.add(item.id);
     try {
       const res = await post(item.payload);
       if (res && res.ok) { done(item, res); continue; }
-      if (res && !res.retry) { failed(item, res.error || "Not accepted"); continue; }
+      if (res && !res.retry && !/too many/i.test(res.error || "")) { failed(item, res.error || "Not accepted"); continue; }
       throw new Error("busy");
     } catch (e) {
-      item.tries++; save();
-      const wait = Math.min(60, 3 * item.tries) * 1000 * (0.5 + Math.random());
-      flushing = false; showSending(); setTimeout(flush, wait); return;
+      item.tries++; save(); showSending();
+      const w = Math.min(30, 4 * item.tries) * 1000 * (0.5 + Math.random());
+      wait = wait ? Math.min(wait, w) : w;
     }
   }
   flushing = false;
+  if (state.outbox.length) retryId = setTimeout(flush, wait || 3000);
 }
 function done(item, res) {
   state.outbox = state.outbox.filter(x => x.id !== item.id);
@@ -175,9 +184,14 @@ function failed(item, msg) {
   }
   save(); refresh();
 }
-function showSending() { refresh(); }
+function sendNote() {
+  const it = state.outbox.find(x => x.payload.type === "exit");
+  return it && it.tries ? `<div style="margin-top:8px">The server is busy. Tried ${it.tries} time${it.tries > 1 ? "s" : ""}; trying again by itself.</div>` : "";
+}
+function showSending() { const n = document.getElementById("snote"); if (n) n.innerHTML = sendNote(); }
 window.addEventListener("online", flush);
-setInterval(flush, 30000);
+setInterval(() => { if (!retryId) flush(); }, 30000);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) flush(); });
 
 /* ---------- registration ---------- */
 const reg = document.getElementById("reg");
@@ -258,7 +272,7 @@ function buildExam() {
     top = `<div class="result">Your score: <b>${res.score}</b> / ${res.total} &nbsp;·&nbsp; ${res.attempted} attempted${note}<div class="sent" style="color:#9EE6C4;margin-top:4px">Score recorded ✓</div>${res.key ? "" : `<div style="margin-top:10px;font-size:15px">Solutions open after the test closes${res.opensAt ? " (" + esc(res.opensAt) + ")" : ""}.</div><button class="btn solbtn" style="margin-top:8px">Show solutions</button><div class="smsg" style="font-size:14px;margin-top:6px;color:#FFD9A0"></div>`}</div>`;
   } else if (ex.done) {
     top = ex.error ? `<div class="pending">Your answers were not accepted: ${esc(ex.error)}</div>`
-      : `<div class="pending"><b>Answers saved on this phone.</b> Sending them to your faculty… Keep this page open; your score and solutions will appear here. ${SCRIPT_URL ? "" : "(No server link set on this page.)"}</div>`;
+      : `<div class="pending"><b>Answers saved on this phone.</b> Sending them to your faculty… Keep this page open; your score and solutions will appear here. ${SCRIPT_URL ? "" : "(No server link set on this page.)"}<div id="snote">${sendNote()}</div></div>`;
   } else {
     top = `<div class="bar"><div class="score"><span class="att">0</span> / ${n} answered</div><div class="prog"><i></i></div><button class="btn send">Submit test</button></div>`;
   }
@@ -390,8 +404,11 @@ function updatePracticeBar() {
   box.querySelector(".prog i").style.width = (100 * t.done / t.total) + "%";
   const pending = state.outbox.some(x => x.payload.type === "score");
   box.querySelector(".sent").textContent = state.sent_pe ? "Score sent ✓" : pending ? "Sending…" : "";
+  const sb = box.querySelector(".send"); sb.disabled = !!state.sent_pe || pending;
+  sb.textContent = state.sent_pe ? "Submitted ✓" : pending ? "Sending…" : "Submit score"; sb.style.opacity = sb.disabled ? ".55" : "";
 }
 function submitPractice(auto) {
+  if (state.sent_pe || state.outbox.some(x => x.payload.type === "score")) return;   // already sent or on its way
   const t = pTally();
   if (!auto && t.done < t.total && !confirm(`You have answered ${t.done} of ${t.total}. Submit this score now?`)) return;
   const answers = DATA.pe.map((q, i) => i in state.ans.pe ? "abcd"[state.ans.pe[i]] : "-").join("");
